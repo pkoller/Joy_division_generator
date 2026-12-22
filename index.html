@@ -9,6 +9,7 @@
   body { margin: 0; min-height: 100vh; display: flex; flex-wrap: wrap; background: #e9edf2; color: #131a2e; font: 15px/1.45 "Segoe UI", system-ui, sans-serif; }
   #view { flex: 1 1 420px; display: grid; place-items: center; padding: 24px; }
   #view svg { width: auto; height: auto; max-width: 100%; max-height: calc(100vh - 48px); display: block; }
+  @media (hover: hover) { #view svg { cursor: grab; } #view.drag svg { cursor: grabbing; } }
   form { flex: 0 1 300px; padding: 28px 24px; background: #fff; display: grid; gap: 18px; align-content: start; }
   h1 { font-size: 20px; margin: 0; }
   p { margin: 0; }
@@ -49,7 +50,8 @@
     <label><span><input type="checkbox" id="turn" checked> Linien mitdrehen</span>
       <small>Aus: Die Linien bleiben waagerecht, nur die Ausschläge folgen dem Pfeil.</small></label>
     <label><span>Neigung: <output id="tiltOut" for="tilt"></output></span>
-      <input type="range" id="tilt" min="0" max="75" step="1"></label>
+      <input type="range" id="tilt" min="0" max="75" step="1">
+      <small>Oder die Grafik mit der Maus nach oben und unten ziehen.</small></label>
     <button type="button" id="front" class="plain">Ansicht zurücksetzen</button>
   </fieldset>
   <label>Anzahl Linien <input type="range" id="lines" min="40" max="110"></label>
@@ -274,6 +276,26 @@
     drawSoon();
   };
   $("arrow").onpointerup = $("arrow").onpointercancel = () => { grab = null; $("arrow").classList.remove("drag"); };
+  // Neigung direkt auf der Grafik: nach oben ziehen kippt nach hinten.
+  // Touch bleibt ausgenommen, damit sich die Seite am Handy weiter scrollen lässt.
+  let tip = null;
+  $("view").onpointerdown = (e) => {
+    if (e.pointerType === "touch" || e.button !== 0 || !e.target.closest("svg")) return;
+    e.preventDefault();
+    $("view").setPointerCapture(e.pointerId);
+    $("view").classList.add("drag");
+    tip = { y: e.clientY, tilt: Number($("tilt").value) };
+  };
+  $("view").onpointermove = (e) => {
+    if (!tip) return;
+    const raw = tip.tilt + (tip.y - e.clientY) * 0.25;
+    const tilt = Math.max(0, Math.min(75, raw));
+    // Am Anschlag neu ansetzen, damit die Gegenrichtung sofort greift.
+    if (tilt !== raw) tip = { y: e.clientY, tilt };
+    $("tilt").value = Math.round(tilt);
+    drawSoon();
+  };
+  $("view").onpointerup = $("view").onpointercancel = () => { tip = null; $("view").classList.remove("drag"); };
   $("front").onclick = () => { $("angle").value = 0; $("tilt").value = 0; draw(); };
   $("turn").onchange = draw;
 
