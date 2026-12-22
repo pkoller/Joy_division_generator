@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Joy Division Generator</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-wrap: wrap; background: #e9edf2; color: #131a2e; font: 15px/1.45 "Segoe UI", system-ui, sans-serif; }
+  #view { flex: 1 1 420px; display: grid; place-items: center; padding: 24px; }
+  #view svg { width: auto; height: auto; max-width: 100%; max-height: calc(100vh - 48px); display: block; }
+  form { flex: 0 1 300px; padding: 28px 24px; background: #fff; display: grid; gap: 18px; align-content: start; }
+  h1 { font-size: 20px; margin: 0; }
+  p { margin: 0; }
+  label { display: grid; gap: 6px; font-weight: 600; }
+  label small { font-weight: 400; color: #4c566d; }
+  .colors { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  input[type=color] { width: 100%; height: 36px; padding: 2px; border: 1px solid #9aa4b8; background: #fff; }
+  input[type=range], input[type=file] { width: 100%; accent-color: #c4452a; }
+  button { font: inherit; font-weight: 600; padding: 10px 14px; border: 1px solid #131a2e; background: #131a2e; color: #fff; cursor: pointer; }
+  button.plain { background: #fff; color: #131a2e; }
+  fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 12px; min-width: 0; }
+  legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
+  #arrow { display: block; width: 100%; height: 190px; background: #e9edf2; cursor: grab; touch-action: none; user-select: none; }
+  #arrow.drag { cursor: grabbing; }
+  input:disabled { opacity: .45; }
+  @media (min-width: 760px) { #view { position: sticky; top: 0; height: 100vh; align-self: flex-start; } }
+  :focus-visible { outline: 3px solid #c4452a; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main id="view"></main>
+<form onsubmit="return false">
+  <h1>Joy Division Generator</h1>
+  <label>Eigene Datei (SVG oder PNG)
+    <input type="file" id="file" accept="image/svg+xml,image/png,image/jpeg">
+    <small>Dunkle Form auf hellem oder transparentem Grund. Die Datei bleibt auf deinem Rechner.</small>
+  </label>
+  <label><span><input type="checkbox" id="invert"> Helle Form auf dunklem Grund</span></label>
+  <label><span>Bildgröße: <output id="scaleOut" for="scale">100 %</output></span>
+    <input type="range" id="scale" min="20" max="300" step="1" value="100" disabled>
+  </label>
+  <p id="msg" role="status"></p>
+  <fieldset>
+    <legend>3D-Richtung: Pfeil drehen</legend>
+    <svg id="arrow" viewBox="-126 -95 252 190" aria-hidden="true"></svg>
+    <label><span>Richtung: <output id="angleOut" for="angle"></output></span>
+      <input type="range" id="angle" min="-180" max="180" step="1"></label>
+    <label><span><input type="checkbox" id="turn" checked> Linien mitdrehen</span>
+      <small>Aus: Die Linien bleiben waagerecht, nur die Ausschläge folgen dem Pfeil.</small></label>
+    <label><span>Neigung: <output id="tiltOut" for="tilt"></output></span>
+      <input type="range" id="tilt" min="0" max="75" step="1"></label>
+    <button type="button" id="front" class="plain">Ansicht zurücksetzen</button>
+  </fieldset>
+  <label>Anzahl Linien <input type="range" id="lines" min="40" max="110"></label>
+  <label>Höhe der Ausschläge <input type="range" id="height" min="1" max="6" step="0.1"></label>
+  <label>Zackigkeit <input type="range" id="rough" min="0" max="1" step="0.05"></label>
+  <label>Strichstärke <input type="range" id="stroke" min="1" max="6" step="0.25"></label>
+  <div class="colors">
+    <label>Oben <input type="color" id="top"></label>
+    <label>Unten <input type="color" id="bottom"></label>
+    <label>Grund <input type="color" id="background"></label>
+  </div>
+  <button type="button" id="svg">SVG speichern</button>
+  <button type="button" id="png">PNG speichern (3600 × 4200)</button>
+  <button type="button" id="reset" class="plain">Zurück zum Bergmotiv</button>
+</form>
+<script>
+// Linien-Relief: macht aus einer Maske (0..1) gestapelte, sich verdeckende Linien.
+(function (root) {
+  const N = 320; // Auflösung der Maske (N x N)
+
+  function rng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Eigenes Motiv: asymmetrischer Berg mit Nebengipfel, in den eine Snowboard-Spur gefahren ist.
+  const MOUNTAIN = [
+    [0.02, 0.96], [0.17, 0.70], [0.25, 0.60], [0.32, 0.64], [0.45, 0.33],
+    [0.56, 0.08], [0.63, 0.21], [0.68, 0.27], [0.76, 0.47], [0.83, 0.58], [0.98, 0.96],
+  ];
+
+  function inPolygon(x, y, p) {
+    let inside = false;
+    for (let i = 0, j = p.length - 1; i < p.length; j = i++) {
+      const [xi, yi] = p[i], [xj, yj] = p[j];
+      if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+
+  function mountainMask() {
+    const m = new Float32Array(N * N);
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const x = c / (N - 1), y = r / (N - 1);
+        if (!inPolygon(x, y, MOUNTAIN)) continue;
+        const t = (y - 0.24) / 0.72; // 0 = Start der Spur, 1 = Tal
+        const trail = 0.56 - 0.03 * t + (0.02 + 0.13 * t) * Math.sin(t * Math.PI * 3.2);
+        const half = 0.016 + 0.024 * t;
+        m[r * N + c] = t > 0 && Math.abs(x - trail) < half ? 0 : 1;
+      }
+    }
+    return m;
+  }
+
+  function blur(src, radius) {
+    let a = src;
+    for (let pass = 0; pass < 2; pass++) {
+      for (const [step, line] of [[1, N], [N, 1]]) {
+        const out = new Float32Array(N * N);
+        for (let l = 0; l < N; l++) {
+          for (let i = 0; i < N; i++) {
+            let sum = 0;
+            for (let k = -radius; k <= radius; k++) {
+              const q = i + k;
+              if (q >= 0 && q < N) sum += a[l * line + q * step];
+            }
+            out[l * line + i * step] = sum / (2 * radius + 1);
+          }
+        }
+        a = out;
+      }
+    }
+    return a;
+  }
+
+  const DEFAULTS = {
+    lines: 72, height: 3.2, rough: 0.6, stroke: 3, seed: 7, angle: 0, turn: true, tilt: 0,
+    top: "#e4f6ff", bottom: "#ff7d5c", background: "#0b1230",
+  };
+
+  // Das Motiv bleibt fest. angle (Grad, 0 = oben, im Uhrzeigersinn) ist die Richtung,
+  // in die sich die Linien erheben. turn: Linien laufen quer zu dieser Richtung.
+  function render(mask, options) {
+    const o = Object.assign({}, DEFAULTS, options);
+    const W = 1200, H = 1400, left = 130, width = 940, top = 230, height = 980;
+    const cx = left + width / 2, cy = top + height / 2;
+    const soft = blur(mask, 2);
+    const gap = height / (o.lines - 1);
+    const amp = gap * o.height;
+    const a = (o.angle * Math.PI) / 180;
+    const ux = Math.sin(a), uy = -Math.cos(a);          // Richtung der Erhebung
+    const lx = o.turn ? -uy : 1, ly = o.turn ? ux : 0;  // Laufrichtung der Linien
+    const nx = -ly, ny = lx;                            // von Linie zu Linie
+
+    // Neigung: Fläche samt Motiv nach hinten kippen, die Ausschläge folgen weiter dem Pfeil.
+    const t = (o.tilt * Math.PI) / 180, st = Math.sin(t), ct = Math.cos(t), D = 2200;
+    const boost = 1 + 1.2 * st;
+    const depth = (y) => D / (D - (y - cy) * st);
+    const yFar = -(height / 2) * ct * depth(top), yNear = (height / 2) * ct * depth(top + height);
+    const fit = Math.min(1, 1080 / (width * depth(top + height)));
+    const point = (x, y, lift) => {
+      const k = depth(y);
+      return [
+        cx + ((x - cx) + ux * lift * boost) * k * fit,
+        cy + (((y - cy) * ct + uy * lift * boost) * k - (yFar + yNear) / 2) * fit,
+      ].map((n) => n.toFixed(1)).join(" ");
+    };
+
+    const sample = (x, y) => {
+      const c = Math.max(0, Math.min(N - 1.001, ((x - left) / width) * (N - 1)));
+      const r = Math.max(0, Math.min(N - 1.001, ((y - top) / height) * (N - 1)));
+      const c0 = Math.floor(c), r0 = Math.floor(r), fc = c - c0, fr = r - r0, k = r0 * N + c0;
+      return (soft[k] * (1 - fc) + soft[k + 1] * fc) * (1 - fr) + (soft[k + N] * (1 - fc) + soft[k + N + 1] * fc) * fr;
+    };
+
+    // Zacken pro Linie fest vorgeben, damit beim Drehen nichts flackert.
+    const rand = rng(o.seed);
+    const noise = Array.from({ length: o.lines }, () => ({
+      knots: Array.from({ length: 64 }, () => rand()),
+      fine: Array.from({ length: 170 }, () => rand()),
+    }));
+    const wrap = (i, n) => ((i % n) + n) % n;
+    const at = (arr, u) => {
+      const p = u * (arr.length - 1), k = Math.floor(p), f = p - k, s = f * f * (3 - 2 * f);
+      return arr[wrap(k, arr.length)] * (1 - s) + arr[wrap(k + 1, arr.length)] * s;
+    };
+
+    const mid = (o.lines - 1) / 2;
+    const reach = (Math.abs(nx) * width + Math.abs(ny) * height) / 2 / gap;
+    const items = [];
+    for (let i = Math.ceil(mid - reach - 1e-6); i <= Math.floor(mid + reach + 1e-6); i++) {
+      const q = (i - mid) * gap, bx = cx + nx * q, by = cy + ny * q;
+      // Linie auf das Feld zuschneiden
+      let s0 = -1e9, s1 = 1e9;
+      for (const [p, d, lo, hi] of [[bx, lx, left, left + width], [by, ly, top, top + height]]) {
+        if (Math.abs(d) < 1e-9) continue;
+        s0 = Math.max(s0, Math.min((lo - p) / d, (hi - p) / d));
+        s1 = Math.min(s1, Math.max((lo - p) / d, (hi - p) / d));
+      }
+      if (s1 - s0 < gap) continue;
+      const { knots, fine } = noise[wrap(i, o.lines)];
+      const steps = Math.max(2, Math.round((s1 - s0) / 2.5));
+      let d = "";
+      for (let k = 0; k <= steps; k++) {
+        const s = s0 + ((s1 - s0) * k) / steps, u = s / width + 0.5;
+        const x = bx + lx * s, y = by + ly * s;
+        const n = at(knots, u) * 0.7 + at(fine, u) * 0.3;
+        const lift = amp * sample(x, y) * (1 - o.rough + o.rough * 1.5 * n) + gap * 0.12 * at(fine, u);
+        d += (k ? "L" : "M") + point(x, y, lift);
+      }
+      const foot = [s1, s0].map((s) => point(bx + lx * s, by + ly * s, -gap * 0.5));
+      items.push({
+        back: q * (nx * ux + ny * uy), // je weiter in Pfeilrichtung, desto weiter hinten
+        svg: `<path d="${d}L${foot[0]}L${foot[1]}Z" fill="${o.background}"/><path d="${d}" fill="none" stroke="url(#verlauf)"/>`,
+      });
+    }
+    items.sort((p, q) => q.back - p.back);
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">` +
+      `<defs><linearGradient id="verlauf" gradientUnits="userSpaceOnUse" x1="0" y1="${(cy - ((yNear - yFar) / 2) * fit).toFixed(1)}" x2="0" y2="${(cy + ((yNear - yFar) / 2) * fit).toFixed(1)}">` +
+      `<stop offset="0" stop-color="${o.top}"/><stop offset="1" stop-color="${o.bottom}"/></linearGradient></defs>` +
+      `<rect width="${W}" height="${H}" fill="${o.background}"/>` +
+      `<g stroke-width="${o.stroke}" stroke-linejoin="round" stroke-linecap="round">${items.map((p) => p.svg).join("")}</g></svg>`;
+  }
+
+  const api = { N, DEFAULTS, mountainMask, render };
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+    if (require.main === module) {
+      require("fs").writeFileSync(require("path").join(__dirname, "berg-linien.svg"), render(mountainMask()));
+      console.log("berg-linien.svg geschrieben");
+    }
+  } else root.Lines = api;
+})(typeof window !== "undefined" ? window : globalThis);
+</script>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const keys = ["lines", "height", "rough", "stroke", "angle", "tilt", "top", "bottom", "background"];
+  let mask = Lines.mountainMask(), image = null, svg = "";
+
+  function draw() {
+    const o = {};
+    for (const k of keys) o[k] = $(k).type === "range" ? Number($(k).value) : $(k).value;
+    o.turn = $("turn").checked;
+    svg = Lines.render(mask, o);
+    $("view").innerHTML = svg;
+    drawArrow(o.angle);
+    $("tiltOut").textContent = o.tilt + "°";
+  }
+
+  function drawArrow(angle) {
+    $("arrow").innerHTML = '<circle r="82" fill="none" stroke="#6b7690" stroke-width="1.5"/>' +
+      '<path transform="rotate(' + angle + ')" d="M0 -74L34 -26H14V62H-14V-26H-34Z" fill="#c4452a" stroke="#c4452a" stroke-linejoin="round"/>';
+    $("angleOut").textContent = angle + "°";
+  }
+
+  let frame = 0;
+  function drawSoon() {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; draw(); });
+  }
+
+  let grab = null;
+  function pointerAngle(e) {
+    const r = $("arrow").getBoundingClientRect();
+    return Math.atan2(e.clientX - r.left - r.width / 2, -(e.clientY - r.top - r.height / 2)) * 180 / Math.PI;
+  }
+  $("arrow").onpointerdown = (e) => {
+    e.preventDefault();
+    $("arrow").setPointerCapture(e.pointerId);
+    $("arrow").classList.add("drag");
+    grab = Number($("angle").value) - pointerAngle(e);
+  };
+  $("arrow").onpointermove = (e) => {
+    if (grab === null) return;
+    const deg = Math.round(grab + pointerAngle(e));
+    $("angle").value = ((deg + 180) % 360 + 360) % 360 - 180;
+    drawSoon();
+  };
+  $("arrow").onpointerup = $("arrow").onpointercancel = () => { grab = null; $("arrow").classList.remove("drag"); };
+  $("front").onclick = () => { $("angle").value = 0; $("tilt").value = 0; draw(); };
+  $("turn").onchange = draw;
+
+  function maskFromImage(img) {
+    const N = Lines.N, c = document.createElement("canvas");
+    c.width = c.height = N;
+    const x = c.getContext("2d");
+    const invert = $("invert").checked;
+    x.fillStyle = invert ? "#000" : "#fff";
+    x.fillRect(0, 0, N, N);
+    // Zeichenfläche ist 940 x 980, daher Seitenverhältnis ausgleichen.
+    const w = img.naturalWidth || 300, h = img.naturalHeight || 300;
+    const s = Math.min(940 / w, 980 / h) * 0.94 * Number($("scale").value) / 100;
+    const dw = (w * s / 940) * N, dh = (h * s / 980) * N;
+    x.drawImage(img, (N - dw) / 2, (N - dh) / 2, dw, dh);
+    const d = x.getImageData(0, 0, N, N).data, m = new Float32Array(N * N);
+    for (let i = 0; i < m.length; i++) {
+      const l = (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) / 255;
+      m[i] = invert ? l : 1 - l;
+    }
+    return m;
+  }
+
+  function setScale(percent, enabled) {
+    $("scale").value = percent;
+    $("scale").disabled = !enabled;
+    $("scaleOut").textContent = percent + " %";
+  }
+
+  function save(blob, name) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  $("file").onchange = () => {
+    const f = $("file").files[0];
+    if (!f) return;
+    const img = new Image();
+    img.onload = () => { image = img; setScale(100, true); mask = maskFromImage(img); $("msg").textContent = ""; draw(); };
+    img.onerror = () => { $("msg").textContent = "Diese Datei lässt sich nicht als Bild öffnen. Bitte SVG, PNG oder JPG wählen."; };
+    img.src = URL.createObjectURL(f);
+  };
+  $("scale").oninput = () => {
+    $("scaleOut").textContent = $("scale").value + " %";
+    if (image) { mask = maskFromImage(image); draw(); }
+  };
+  $("invert").onchange = () => { if (image) { mask = maskFromImage(image); draw(); } };
+  $("reset").onclick = () => { image = null; setScale(100, false); $("file").value = ""; $("msg").textContent = ""; mask = Lines.mountainMask(); init(); };
+  $("svg").onclick = () => save(new Blob([svg], { type: "image/svg+xml" }), "linien.svg");
+  $("png").onclick = () => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = 3600; c.height = 4200;
+      c.getContext("2d").drawImage(img, 0, 0, 3600, 4200);
+      c.toBlob((b) => save(b, "linien.png"), "image/png");
+    };
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  };
+  function init() { for (const k of keys) $(k).value = Lines.DEFAULTS[k]; draw(); }
+  for (const k of keys) $(k).oninput = drawSoon;
+  init();
+</script>
+</body>
+</html>
