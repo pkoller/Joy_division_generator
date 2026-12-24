@@ -186,14 +186,25 @@
       }
     } else {
       // Einfarbiger Grund: Der Großteil des Randes hat fast dieselbe Farbe.
-      const colors = solid.map(color), c = [0, 1, 2].map((k) => quantile(colors.map((v) => v[k]), 0.5));
-      const near = colors.map((v) => distance(v, c)).filter((d) => d < 0.12);
+      const median = (list) => [0, 1, 2].map((k) => quantile(list.map((i) => color(i)[k]), 0.5));
+      const c = median(solid), near = solid.map((i) => distance(color(i), c)).filter((d) => d < 0.12);
       if (near.length >= edge.length * 0.6) { ground = c; noise = quantile(near, 0.95); }
+      else if (solid.length === edge.length) {
+        // Farbverlauf als Grund: zwischen den vier Ecken mischen und am Rand prüfen, ob das passt.
+        const corner = (x0, y0) => median(edge.filter((i) => Math.abs((i % w) - x0) < 2 * rim && Math.abs(Math.floor(i / w) - y0) < 2 * rim));
+        const [a, b, d, e] = [corner(0, 0), corner(w - 1, 0), corner(0, h - 1), corner(w - 1, h - 1)];
+        const blend = (i) => {
+          const u = (i % w) / Math.max(1, w - 1), v = Math.floor(i / w) / Math.max(1, h - 1);
+          return [0, 1, 2].map((k) => (a[k] * (1 - u) + b[k] * u) * (1 - v) + (d[k] * (1 - u) + e[k] * u) * v);
+        };
+        const fits = edge.map((i) => distance(color(i), blend(i))).filter((q) => q < 0.08);
+        if (fits.length >= edge.length * 0.7) { ground = blend; noise = quantile(fits, 0.95); }
+      }
     }
 
     if (ground) {
       // Alles, was sich farblich vom Grund abhebt, gehört zur Form.
-      for (let i = 0; i < n; i++) values[i] = distance(color(i), ground) * (px[i * 4 + 3] / 255);
+      for (let i = 0; i < n; i++) values[i] = distance(color(i), typeof ground === "function" ? ground(i) : ground) * (px[i * 4 + 3] / 255);
       const floor = noise + 0.03, bins = histogram(floor, 1.001);
       if (!bins.some((b) => b)) return null;
       stretch(noise, Math.max(floor, share(bins, 0.9, floor, 1.001)));
