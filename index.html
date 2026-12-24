@@ -33,11 +33,16 @@
 <main id="view"></main>
 <form onsubmit="return false">
   <h1>Joy Division Generator</h1>
-  <label>Eigene Datei (SVG oder PNG)
-    <input type="file" id="file" accept="image/svg+xml,image/png,image/jpeg">
-    <small>Dunkle Form auf hellem oder transparentem Grund. Die Datei bleibt auf deinem Rechner.</small>
+  <label>Eigenes Bild (Foto, Logo oder SVG)
+    <input type="file" id="file" accept="image/*">
+    <small>Auch in Farbe: Grund und Kontrast werden automatisch gesucht. Die Datei bleibt auf deinem Rechner.</small>
   </label>
-  <label><span><input type="checkbox" id="invert"> Helle Form auf dunklem Grund</span></label>
+  <label><span>Kontrast: <output id="contrastOut" for="contrast">50 %</output></span>
+    <input type="range" id="contrast" min="0" max="100" step="1" value="50" disabled>
+    <small>Links weiche Graustufen, rechts hartes Schwarz-Weiß.</small>
+  </label>
+  <label><span><input type="checkbox" id="invert" disabled> Hoch und tief tauschen</span>
+    <small>Falls sich der Grund erhebt statt der Form.</small></label>
   <label><span>Bildgröße: <output id="scaleOut" for="scale">100 %</output></span>
     <input type="range" id="scale" min="20" max="300" step="1" value="100" disabled>
   </label>
@@ -133,6 +138,115 @@
     return a;
   }
 
+  // Sucht in beliebigen Bildpunkten (RGBA) den Kontrast. Ergebnis: values (0 = Grund, 1 = Form)
+  // und threshold, die Grenze dazwischen. null, wenn das Bild praktisch einfarbig ist.
+  function findContrast(px, w, h) {
+    const n = w * h, BINS = 1024;
+    // Kanäle nach Helligkeitsempfinden gewichten, Schwarz und Weiß liegen dann genau 1 auseinander.
+    const wr = Math.sqrt(0.299), wg = Math.sqrt(0.587), wb = Math.sqrt(0.114);
+    const color = (i) => [(px[i * 4] / 255) * wr, (px[i * 4 + 1] / 255) * wg, (px[i * 4 + 2] / 255) * wb];
+    const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    const quantile = (list, q) => list.sort((a, b) => a - b)[Math.floor((list.length - 1) * q)];
+    const values = new Float32Array(n);
+
+    // Häufigkeit der Werte zwischen lo und hi, kleinere und größere bleiben außen vor.
+    const histogram = (lo, hi) => {
+      const bins = new Float64Array(BINS + 1);
+      for (let i = 0; i < n; i++) if (values[i] >= lo && values[i] <= hi) bins[Math.floor(((values[i] - lo) / (hi - lo)) * BINS)]++;
+      return bins;
+    };
+    const share = (bins, q, lo, hi) => {
+      let rest = q * bins.reduce((a, b) => a + b, 0), k = 0;
+      while (k < BINS && (rest -= bins[k]) > 0) k++;
+      return lo + ((hi - lo) * k) / BINS;
+    };
+    const stretch = (lo, hi) => {
+      for (let i = 0; i < n; i++) values[i] = Math.max(0, Math.min(1, (values[i] - lo) / (hi - lo)));
+    };
+
+    // Der Bildrand verrät den Grund.
+    const rim = Math.max(1, Math.round(Math.min(w, h) * 0.02)), edge = [];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= rim && y < h - rim && x === rim && w > 2 * rim) x = w - rim;
+        edge.push(y * w + x);
+      }
+    }
+    const solid = edge.filter((i) => px[i * 4 + 3] > 127);
+    let ground = null, noise = 0;
+    if (solid.length < edge.length / 2) {
+      // Transparenter Grund: Weiß, Schwarz oder Grau unterlegen, je nachdem, wovon sich die Form abhebt.
+      const shape = [];
+      for (let i = 0, step = Math.ceil(n / 50000); i < n; i += step) if (px[i * 4 + 3] > 127) shape.push(color(i));
+      let best = -1;
+      for (const g of [1, 0, 0.5]) {
+        const c = [wr * g, wg * g, wb * g];
+        const d = shape.length ? quantile(shape.map((s) => distance(s, c)), 0.1) : 0;
+        if (d > best + 0.01) { best = d; ground = c; }
+      }
+    } else {
+      // Einfarbiger Grund: Der Großteil des Randes hat fast dieselbe Farbe.
+      const colors = solid.map(color), c = [0, 1, 2].map((k) => quantile(colors.map((v) => v[k]), 0.5));
+      const near = colors.map((v) => distance(v, c)).filter((d) => d < 0.12);
+      if (near.length >= edge.length * 0.6) { ground = c; noise = quantile(near, 0.95); }
+    }
+
+    if (ground) {
+      // Alles, was sich farblich vom Grund abhebt, gehört zur Form.
+      for (let i = 0; i < n; i++) values[i] = distance(color(i), ground) * (px[i * 4 + 3] / 255);
+      const floor = noise + 0.03, bins = histogram(floor, 1.001);
+      if (!bins.some((b) => b)) return null;
+      stretch(noise, Math.max(floor, share(bins, 0.9, floor, 1.001)));
+      return { values, threshold: 0.25 };
+    }
+
+    // Foto ohne klaren Grund: die Farbachse mit den größten Unterschieden suchen (Hauptkomponente).
+    const mean = [0, 0, 0], cov = new Float64Array(9);
+    for (let i = 0; i < n; i++) { const c = color(i); for (let k = 0; k < 3; k++) mean[k] += c[k] / n; }
+    for (let i = 0; i < n; i++) {
+      const c = color(i);
+      for (let r = 0; r < 3; r++) for (let k = 0; k < 3; k++) cov[r * 3 + k] += ((c[r] - mean[r]) * (c[k] - mean[k])) / n;
+    }
+    let axis = [1, 0.8, 0.6];
+    for (let step = 0; step < 50; step++) {
+      const v = [0, 3, 6].map((r) => cov[r] * axis[0] + cov[r + 1] * axis[1] + cov[r + 2] * axis[2]);
+      const length = Math.hypot(...v);
+      if (length < 1e-7) return null;
+      axis = v.map((x) => x / length);
+    }
+    for (let i = 0; i < n; i++) {
+      const c = color(i);
+      values[i] = (c[0] - mean[0]) * axis[0] + (c[1] - mean[1]) * axis[1] + (c[2] - mean[2]) * axis[2];
+    }
+    const all = histogram(-1.001, 1.001), lo = share(all, 0.02, -1.001, 1.001), hi = share(all, 0.98, -1.001, 1.001);
+    if (hi - lo < 0.03) return null;
+    stretch(lo, hi);
+
+    // Grenze nach Otsu: trennt die Werte in zwei möglichst einheitliche Gruppen.
+    const bins = histogram(0, 1);
+    let sum = 0, count = 0, part = 0, best = -1, threshold = 0.5;
+    for (let k = 0; k <= BINS; k++) sum += k * bins[k];
+    for (let k = 0; k < BINS; k++) {
+      count += bins[k]; part += k * bins[k];
+      if (!count || count === n) continue;
+      const gap = part / count - (sum - part) / (n - count), score = count * (n - count) * gap * gap;
+      if (score > best) { best = score; threshold = (k + 1) / BINS; }
+    }
+    // Was am Rand überwiegt, ist der Grund und bleibt unten.
+    const average = (list) => list.reduce((a, i) => a + values[i], 0) / list.length;
+    if (average(edge) > values.reduce((a, b) => a + b, 0) / n) {
+      for (let i = 0; i < n; i++) values[i] = 1 - values[i];
+      threshold = 1 - threshold;
+    }
+    return { values, threshold };
+  }
+
+  // contrast 0 lässt die Graustufen, 1 macht an der Grenze hartes Schwarz-Weiß.
+  function sharpen(v, threshold, contrast) {
+    const c = contrast * 0.98;
+    return Math.max(0, Math.min(1, (v - threshold * c) / (1 - c)));
+  }
+
   const DEFAULTS = {
     lines: 72, height: 3.2, rough: 0.6, stroke: 3, seed: 7, angle: 0, turn: true, tilt: 0,
     top: "#ffffff", bottom: "#ffffff", background: "#000000",
@@ -222,7 +336,7 @@
       `<g stroke-width="${o.stroke}" stroke-linejoin="round" stroke-linecap="round">${items.map((p) => p.svg).join("")}</g></svg>`;
   }
 
-  const api = { N, DEFAULTS, mountainMask, render };
+  const api = { N, DEFAULTS, mountainMask, findContrast, sharpen, render };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     if (require.main === module) {
@@ -235,7 +349,7 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const keys = ["lines", "height", "rough", "stroke", "angle", "tilt", "top", "bottom", "background"];
-  let mask = Lines.mountainMask(), image = null, svg = "";
+  let mask = Lines.mountainMask(), image = null, svg = ""; // image: { canvas, threshold } nach der Analyse
 
   function draw() {
     const o = {};
@@ -299,30 +413,61 @@
   $("front").onclick = () => { $("angle").value = 0; $("tilt").value = 0; draw(); };
   $("turn").onchange = draw;
 
-  function maskFromImage(img) {
+  // Einmal pro Datei: Kontrast suchen und als Graustufenbild ablegen (Schwarz = Grund, Weiß = Form).
+  function analyse(img) {
+    const w = img.naturalWidth || 300, h = img.naturalHeight || 300, s = 800 / Math.max(w, h);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(w * s));
+    canvas.height = Math.max(1, Math.round(h * s));
+    const x = canvas.getContext("2d", { willReadFrequently: true });
+    x.imageSmoothingQuality = "high";
+    x.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const pixels = x.getImageData(0, 0, canvas.width, canvas.height), d = pixels.data;
+    const found = Lines.findContrast(d, canvas.width, canvas.height);
+    if (!found) return null;
+    for (let i = 0; i < found.values.length; i++) {
+      d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = found.values[i] * 255;
+      d[i * 4 + 3] = 255;
+    }
+    x.putImageData(pixels, 0, 0);
+    return { canvas, threshold: found.threshold };
+  }
+
+  function maskFromImage({ canvas, threshold }) {
     const N = Lines.N, c = document.createElement("canvas");
     c.width = c.height = N;
     const x = c.getContext("2d");
-    const invert = $("invert").checked;
-    x.fillStyle = invert ? "#000" : "#fff";
-    x.fillRect(0, 0, N, N);
+    x.imageSmoothingQuality = "high";
     // Zeichenfläche ist 940 x 980, daher Seitenverhältnis ausgleichen.
-    const w = img.naturalWidth || 300, h = img.naturalHeight || 300;
+    const w = canvas.width, h = canvas.height;
     const s = Math.min(940 / w, 980 / h) * 0.94 * Number($("scale").value) / 100;
     const dw = (w * s / 940) * N, dh = (h * s / 980) * N;
-    x.drawImage(img, (N - dw) / 2, (N - dh) / 2, dw, dh);
+    x.drawImage(canvas, (N - dw) / 2, (N - dh) / 2, dw, dh);
     const d = x.getImageData(0, 0, N, N).data, m = new Float32Array(N * N);
+    const contrast = Number($("contrast").value) / 100, invert = $("invert").checked;
     for (let i = 0; i < m.length; i++) {
-      const l = (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) / 255;
-      m[i] = invert ? l : 1 - l;
+      const v = Lines.sharpen(d[i * 4] / 255, threshold, contrast);
+      m[i] = (invert ? 1 - v : v) * d[i * 4 + 3] / 255; // außerhalb des Bildes bleibt es flach
     }
     return m;
   }
 
-  function setScale(percent, enabled) {
-    $("scale").value = percent;
-    $("scale").disabled = !enabled;
-    $("scaleOut").textContent = percent + " %";
+  function showPercent() {
+    for (const id of ["scale", "contrast"]) $(id + "Out").textContent = $(id).value + " %";
+  }
+
+  // Regler für das eigene Bild auf Anfang stellen, ohne Bild sind sie gesperrt.
+  function resetImageControls(enabled) {
+    $("scale").value = 100;
+    $("contrast").value = 50;
+    $("invert").checked = false;
+    for (const id of ["scale", "contrast", "invert"]) $(id).disabled = !enabled;
+    showPercent();
+  }
+
+  function updateImage() {
+    showPercent();
+    if (image) { mask = maskFromImage(image); drawSoon(); }
   }
 
   function save(blob, name) {
@@ -337,16 +482,19 @@
     const f = $("file").files[0];
     if (!f) return;
     const img = new Image();
-    img.onload = () => { image = img; setScale(100, true); mask = maskFromImage(img); $("msg").textContent = ""; draw(); };
-    img.onerror = () => { $("msg").textContent = "Diese Datei lässt sich nicht als Bild öffnen. Bitte SVG, PNG oder JPG wählen."; };
+    img.onload = () => {
+      const found = analyse(img);
+      if (!found) { $("msg").textContent = "Dieses Bild ist fast einfarbig, darin ist kein Kontrast zu finden."; return; }
+      image = found;
+      $("msg").textContent = "";
+      resetImageControls(true);
+      updateImage();
+    };
+    img.onerror = () => { $("msg").textContent = "Diese Datei lässt sich nicht als Bild öffnen. Bitte JPG, PNG, WebP oder SVG wählen."; };
     img.src = URL.createObjectURL(f);
   };
-  $("scale").oninput = () => {
-    $("scaleOut").textContent = $("scale").value + " %";
-    if (image) { mask = maskFromImage(image); draw(); }
-  };
-  $("invert").onchange = () => { if (image) { mask = maskFromImage(image); draw(); } };
-  $("reset").onclick = () => { image = null; setScale(100, false); $("file").value = ""; $("msg").textContent = ""; mask = Lines.mountainMask(); init(); };
+  $("scale").oninput = $("contrast").oninput = $("invert").onchange = updateImage;
+  $("reset").onclick = () => { image = null; resetImageControls(false); $("file").value = ""; $("msg").textContent = ""; mask = Lines.mountainMask(); init(); };
   $("svg").onclick = () => save(new Blob([svg], { type: "image/svg+xml" }), "linien.svg");
   $("png").onclick = () => {
     const img = new Image();
